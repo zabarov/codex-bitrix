@@ -1,0 +1,38 @@
+name: Codex Orchestrator
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main"]
+
+jobs:
+  codex:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.2"
+          coverage: none
+
+      - name: Install composer deps
+        run: composer install --no-interaction --prefer-dist
+
+      - name: Prepare Codex environment
+        run: ./codex/bin/codex-init --skip-composer
+
+      - name: Run Codex (mock provider)
+        env:
+          CODEX_MODEL_CMD: "./codex/bin/codex-model --provider mock"
+        run: ./codex/bin/codex-orchestrate --stage=generate
+
+      - name: Run tests
+        run: |
+          vendor/bin/phpunit --configuration codex/config/phpunit.xml --log-junit codex/results/checks/phpunit-junit.xml
+          vendor/bin/phpstan analyse -c codex/config/phpstan.neon --error-format=json > codex/results/checks/phpstan-report.json
+
+      - name: Snapshot
+        run: ./codex/bin/codex-snapshot --includes codex/config/includes.txt --excludes codex/config/excludes.txt

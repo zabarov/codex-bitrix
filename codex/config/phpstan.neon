@@ -1,0 +1,19 @@
+# PHPStan config for Bitrix-only projects under Codex
+parameters:
+  level: 7
+
+  # Directories with Bitrix business code
+  paths:
+    - local/components
+    - local/modules
+
+  # Exclude vendor/core/tools to keep the noise low
+  excludes_analyse:
+    - vendor
+    - bitrix
+    - codex
+
+  inferPrivatePropertyTypeFromConstructor: true
+  checkMissingIterableValueType: true
+  checkGenericClassInNonGenericObjectType: true
+  reportUnusedPrivateElements: true

@@ -1,0 +1,42 @@
+[
+  {
+    "id": "001-generate-entities",
+    "title": "Генерация ORM-сущностей и миграций",
+    "description": "Создать D7-сущности и миграции на основе codex/inputs/requirements.md и codex/specs/domain.md.",
+    "batch_file": "codex/batches/001-generate-entities.yaml",
+    "status": "pending",
+    "kind": "generate",
+    "depends_on": [],
+    "allow_retries": 3
+  },
+  {
+    "id": "010-generate-services",
+    "title": "Сервисы и бизнес-логика",
+    "description": "Создать сервисы и слой бизнес-логики для основных сценариев из ТЗ.",
+    "batch_file": "codex/batches/010-generate-services.yaml",
+    "status": "pending",
+    "kind": "generate",
+    "depends_on": ["001-generate-entities"],
+    "allow_retries": 3
+  },
+  {
+    "id": "020-generate-components",
+    "title": "Компоненты/контроллеры",
+    "description": "Создать Bitrix-компоненты или контроллеры, привязанные к сервисам и роутингу/страницам.",
+    "batch_file": "codex/batches/020-generate-components.yaml",
+    "status": "pending",
+    "kind": "generate",
+    "depends_on": ["010-generate-services"],
+    "allow_retries": 3
+  },
+  {
+    "id": "090-tests-and-quality",
+    "title": "Тесты, статический анализ и стиль",
+    "description": "Добить тесты, phpstan и стиль до выполнения DoD.",
+    "batch_file": "codex/batches/100-tests.yaml",
+    "status": "pending",
+    "kind": "quality",
+    "depends_on": ["020-generate-components"],
+    "allow_retries": 5
+  }
+]

@@ -1,0 +1,19 @@
+id: "generate_services"
+
+stages:
+  - name: "generate"
+    prompt_template: "codex/inputs/prompts/generate_prompt.md"
+    inputs:
+      - "codex/inputs/requirements.md"
+      - "codex/specs/domain.md"
+      - "codex/config/standards/bitrix.md"
+    outputs:
+      - "code"
+
+  - name: "fix_tests"
+    prompt_template: "codex/inputs/prompts/fix_prompt.md"
+    inputs:
+      - "codex/results/checks/phpunit-junit.xml"
+      - "codex/config/standards/bitrix.md"
+    outputs:
+      - "code"

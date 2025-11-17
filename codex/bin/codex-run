@@ -1,0 +1,512 @@
+#!/usr/bin/env python3
+
+"""
+Codex runner for Bitrix projects.
+
+Main responsibilities:
+1. Parse the requested batch YAML + stage definition.
+2. Render the prompt template and inline referenced files.
+3. Call the Codex model command (CLI/API specified by the user).
+4. Apply returned patches to the working tree.
+5. Update batches/pipeline.json so the developer always sees the current status.
+6. Store prompts, raw responses and applied patches inside codex/results/*.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import List, Optional, Sequence, Tuple
+
+import yaml
+
+
+FILE_TAG_RE = re.compile(r"\{\{\s*file:(.+?)\s*\}\}")
+CODE_BLOCK_RE = re.compile(r"```(?:diff)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
+
+
+class RunnerError(Exception):
+    """Domain specific error to distinguish controllable failures."""
+
+
+@dataclass
+class StageDefinition:
+    name: str
+    prompt_template: Path
+    inputs: List[str]
+    outputs: List[str]
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Execute a Codex batch stage: build prompt, call model, apply patches, update pipeline."
+    )
+    parser.add_argument(
+        "batch_file",
+        help="Path to codex/batches/*.yaml that describes the batch",
+    )
+    parser.add_argument(
+        "--stage",
+        help="Stage name to run from the YAML file. Defaults to the first stage.",
+    )
+    parser.add_argument(
+        "--model-cmd",
+        help="Shell command used to call the Codex model (defaults to CODEX_MODEL_CMD env). "
+        "Prompt is piped to STDIN, response is read from STDOUT.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Render prompt and update artifacts, but do not call the model, apply patches or touch pipeline.",
+    )
+    parser.add_argument(
+        "--no-apply",
+        action="store_true",
+        help="Do not apply patches even if the model returns them. Useful for inspection.",
+    )
+    parser.add_argument(
+        "--success-status",
+        default="done",
+        help="Pipeline status to set after successful run (default: done).",
+    )
+    parser.add_argument(
+        "--failure-status",
+        default="failed",
+        help="Pipeline status to set when the run fails (default: failed).",
+    )
+    parser.add_argument(
+        "--skip-status-update",
+        action="store_true",
+        help="Do not modify codex/batches/pipeline.json statuses.",
+    )
+    return parser.parse_args()
+
+
+def resolve_paths() -> Tuple[Path, Path]:
+    bin_dir = Path(__file__).resolve().parent
+    codex_dir = bin_dir.parent
+    project_root = codex_dir.parent
+    return codex_dir, project_root
+
+
+def load_batch(batch_path: Path, stage_name: Optional[str]) -> Tuple[str, StageDefinition]:
+    data = yaml.safe_load(batch_path.read_text())
+    batch_id = data.get("id")
+    if not batch_id:
+        raise RunnerError(f"Batch file {batch_path} must contain an 'id'.")
+    stages = data.get("stages")
+    if not stages:
+        raise RunnerError(f"Batch file {batch_path} must include at least one stage.")
+
+    selected_stage = stage_name or stages[0]["name"]
+    for stage in stages:
+        if stage["name"] == selected_stage:
+            prompt_template = Path(stage["prompt_template"])
+            inputs = list(stage.get("inputs", []))
+            outputs = list(stage.get("outputs", []))
+            return batch_id, StageDefinition(
+                name=selected_stage,
+                prompt_template=prompt_template,
+                inputs=inputs,
+                outputs=outputs,
+            )
+
+    raise RunnerError(
+        f"Stage '{selected_stage}' was not found in {batch_path}. "
+        f"Available stages: {[stage['name'] for stage in stages]}"
+    )
+
+
+def read_file(path: Path) -> str:
+    try:
+        return path.read_text()
+    except FileNotFoundError:
+        return f"[missing file: {path}]"
+
+
+def render_template(template_path: Path, project_root: Path) -> str:
+    template_text = read_file(project_root / template_path)
+
+    def replace(match: re.Match) -> str:
+        raw_path = match.group(1).strip()
+        full_path = project_root / raw_path
+        content = read_file(full_path)
+        header = f"\n# file:{raw_path}\n"
+        footer = f"\n# endfile:{raw_path}\n"
+        return f"{header}{content}{footer}"
+
+    return FILE_TAG_RE.sub(replace, template_text)
+
+
+def build_prompt(
+    project_root: Path,
+    batch_id: str,
+    stage: StageDefinition,
+) -> str:
+    rendered_template = render_template(stage.prompt_template, project_root)
+    attachments: List[str] = []
+    for rel_path in stage.inputs:
+        attachments.append(rel_path)
+
+    prompt_sections = [
+        f"# Codex Runner\nBatch: {batch_id}\nStage: {stage.name}\nWorking dir: {project_root}\n",
+        rendered_template,
+    ]
+
+    for rel_path in attachments:
+        full_path = project_root / rel_path
+        content = read_file(full_path)
+        prompt_sections.append(f"\n# attachment:{rel_path}\n{content}\n# end-attachment:{rel_path}\n")
+
+    prompt_text = "\n".join(prompt_sections).strip() + "\n"
+    return prompt_text
+
+
+def timestamp() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def ensure_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+
+
+def detect_model_command(args: argparse.Namespace) -> Sequence[str]:
+    command = args.model_cmd or os.environ.get("CODEX_MODEL_CMD")
+    if command:
+        return shlex.split(command)
+
+    # fallback to bundled codex-model script
+    bin_dir = Path(__file__).resolve().parent
+    default_model = bin_dir / "codex-model"
+    if default_model.exists():
+        return [str(default_model)]
+
+    raise RunnerError(
+        "Model command is not configured. Set CODEX_MODEL_CMD, pass --model-cmd, "
+        "or ensure codex/bin/codex-model exists."
+    )
+
+
+def call_model(command: Sequence[str], prompt_text: str, cwd: Path) -> str:
+    proc = subprocess.run(
+        command,
+        input=prompt_text.encode("utf-8"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=str(cwd),
+        check=False,
+    )
+    output = proc.stdout.decode("utf-8", errors="replace")
+    if proc.returncode != 0:
+        stderr = proc.stderr.decode("utf-8", errors="replace")
+        raise RunnerError(
+            f"Model command exited with code {proc.returncode}.\nSTDOUT:\n{output}\nSTDERR:\n{stderr}"
+        )
+    return output
+
+
+def extract_patch_blocks(response: str) -> List[str]:
+    patches: List[str] = []
+    for block in CODE_BLOCK_RE.findall(response):
+        snippet = block.strip()
+        if "diff --git" in snippet or snippet.startswith("--- "):
+            patches.append(snippet)
+
+    if not patches and "diff --git" in response:
+        idx = response.index("diff --git")
+        patches.append(response[idx:].strip())
+
+    return patches
+
+
+def apply_patch(repo_root: Path, patch_text: str) -> None:
+    proc = subprocess.run(
+        ["git", "apply", "--whitespace=nowarn", "-"],
+        input=patch_text.encode("utf-8"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=str(repo_root),
+        check=False,
+    )
+    if proc.returncode != 0:
+        stderr = proc.stderr.decode("utf-8", errors="replace")
+        raise RunnerError(f"Failed to apply patch:\n{stderr}")
+
+
+def sanitize_name(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "_", value)
+
+
+def state_dir(codex_dir: Path) -> Path:
+    path = codex_dir / "results" / "state"
+    ensure_dir(path)
+    return path
+
+
+def record_last_run(
+    codex_dir: Path,
+    batch_id: str,
+    batch_file: Path,
+    stage_name: str,
+) -> None:
+    data = {
+        "batch_id": batch_id,
+        "batch_file": str(batch_file),
+        "stage": stage_name,
+        "recorded_at": timestamp(),
+    }
+    state_path = state_dir(codex_dir) / "last-run.json"
+    state_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def as_relative(path: Path, root: Path) -> Path:
+    try:
+        return path.relative_to(root)
+    except ValueError:
+        return path
+
+
+def pipeline_path(codex_dir: Path) -> Path:
+    return codex_dir / "batches" / "pipeline.json"
+
+
+def update_pipeline_status(
+    codex_dir: Path,
+    batch_id: str,
+    stage_name: str,
+    new_status: str,
+) -> bool:
+    path = pipeline_path(codex_dir)
+    if not path.exists():
+        return False
+
+    data = json.loads(path.read_text())
+    changed = False
+    now = timestamp()
+    for item in data:
+        if item.get("id") == batch_id:
+            if item.get("status") != new_status or item.get("last_stage") != stage_name:
+                item["status"] = new_status
+                item["last_stage"] = stage_name
+                item["updated_at"] = now
+                changed = True
+            break
+    if changed:
+        path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    return changed
+def load_pipeline_entry(codex_dir: Path, batch_id: str) -> Optional[dict]:
+    path = pipeline_path(codex_dir)
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text())
+    except json.JSONDecodeError:
+        return None
+    for item in data:
+        if item.get("id") == batch_id:
+            return item
+    return None
+
+
+def update_batch_report(
+    codex_dir: Path,
+    batch_id: str,
+    batch_meta: Optional[dict],
+    run_record: dict,
+    aggregate_status: str,
+) -> None:
+    report_dir = codex_dir / "results" / "batches"
+    ensure_dir(report_dir)
+    json_path = report_dir / f"{batch_id}.json"
+    if json_path.exists():
+        try:
+            payload = json.loads(json_path.read_text())
+        except json.JSONDecodeError:
+            payload = {}
+    else:
+        payload = {}
+
+    if not payload:
+        payload = {
+            "batch_id": batch_id,
+            "runs": [],
+        }
+        if batch_meta:
+            payload["title"] = batch_meta.get("title")
+            payload["description"] = batch_meta.get("description")
+            payload["batch_file"] = batch_meta.get("batch_file")
+            payload["kind"] = batch_meta.get("kind")
+            payload["depends_on"] = batch_meta.get("depends_on", [])
+
+    payload["status"] = aggregate_status
+    payload["last_stage"] = run_record["stage"]
+    payload["updated_at"] = run_record["timestamp"]
+    payload["runs"].append(run_record)
+
+    json_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    md_path = report_dir / f"{batch_id}.md"
+    render_batch_markdown(payload, md_path)
+
+
+def render_batch_markdown(payload: dict, md_path: Path) -> None:
+    lines: List[str] = []
+    title = payload.get("title")
+    header = f"# Батч {payload.get('batch_id')}"
+    if title:
+        header += f" — {title}"
+    lines.append(header)
+    lines.append("")
+    lines.append(f"- Статус: `{payload.get('status', 'unknown')}`")
+    if payload.get("last_stage"):
+        lines.append(f"- Последняя стадия: `{payload['last_stage']}`")
+    if payload.get("updated_at"):
+        lines.append(f"- Обновлён: {payload['updated_at']}")
+    if payload.get("batch_file"):
+        lines.append(f"- Batch file: `{payload['batch_file']}`")
+    if payload.get("depends_on"):
+        deps = ", ".join(payload["depends_on"])
+        lines.append(f"- Depends on: {deps}")
+    if payload.get("description"):
+        lines.append("")
+        lines.append("## Описание")
+        lines.append(payload["description"])
+    lines.append("")
+    lines.append("## Запуски")
+    lines.append("")
+    for run in payload.get("runs", []):
+        lines.append(
+            f"### {run.get('timestamp')} — стадия `{run.get('stage')}` ({run.get('status')})"
+        )
+        lines.append(f"- Prompt: `{run.get('prompt')}`")
+        lines.append(f"- Response: `{run.get('response')}`")
+        lines.append(f"- Патчей применено: {run.get('patches_applied', 0)}")
+        notes = run.get("notes")
+        if notes:
+            lines.append(f"- Notes: {notes}")
+        lines.append("")
+    md_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+
+
+def main() -> int:
+    args = parse_args()
+    codex_dir, project_root = resolve_paths()
+    batch_path = (project_root / args.batch_file).resolve()
+    if not batch_path.exists():
+        raise RunnerError(f"Batch file '{batch_path}' does not exist.")
+
+    batch_id, stage = load_batch(batch_path, args.stage)
+    batch_meta = load_pipeline_entry(codex_dir, batch_id)
+    prompt_text = build_prompt(project_root, batch_id, stage)
+    batch_rel_path = as_relative(batch_path, project_root)
+    record_last_run(codex_dir, batch_id, batch_rel_path, stage.name)
+
+    artifacts_dir = codex_dir / "results" / "artifacts"
+    ensure_dir(artifacts_dir)
+    suffix = sanitize_name(f"{batch_id}-{stage.name}")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    artifact_prefix = f"{stamp}-{suffix}"
+
+    prompt_path = artifacts_dir / f"{artifact_prefix}.prompt.md"
+    prompt_path.write_text(prompt_text, encoding="utf-8")
+
+    if args.dry_run:
+        print(f"[codex-run] Dry run finished. Prompt saved to {prompt_path}")
+        return 0
+
+    model_command = detect_model_command(args)
+    if not model_command:
+        raise RunnerError(
+            "Model command is not configured. Pass --model-cmd or set CODEX_MODEL_CMD env variable."
+        )
+
+    response_path = artifacts_dir / f"{artifact_prefix}.response.txt"
+    patch_file = artifacts_dir / f"{artifact_prefix}.patch"
+    patches_applied = 0
+    status_note: Optional[str] = None
+
+    print(f"[codex-run] batch={batch_id} stage={stage.name}")
+    if not args.skip_status_update:
+        update_pipeline_status(codex_dir, batch_id, stage.name, "in_progress")
+
+    try:
+        response_text = call_model(model_command, prompt_text, project_root)
+        response_path.write_text(response_text, encoding="utf-8")
+
+        patches = extract_patch_blocks(response_text)
+
+        if patches:
+            patch_file.write_text("\n\n".join(patches), encoding="utf-8")
+            if not args.no_apply:
+                for patch in patches:
+                    apply_patch(project_root, patch)
+                    patches_applied += 1
+            else:
+                status_note = f"Patches captured in {patch_file} (not applied because --no-apply)."
+        else:
+            status_note = "Model output did not contain diff blocks."
+
+        if not args.skip_status_update:
+            update_pipeline_status(codex_dir, batch_id, stage.name, args.success_status)
+
+        run_record = {
+            "timestamp": timestamp(),
+            "stage": stage.name,
+            "status": "success",
+            "prompt": str(as_relative(prompt_path, project_root)),
+            "response": str(as_relative(response_path, project_root)),
+            "patches_applied": patches_applied,
+            "notes": status_note,
+        }
+        update_batch_report(
+            codex_dir,
+            batch_id,
+            batch_meta,
+            run_record,
+            args.success_status,
+        )
+
+    except RunnerError as exc:
+        if not args.skip_status_update:
+            update_pipeline_status(codex_dir, batch_id, stage.name, args.failure_status)
+        run_record = {
+            "timestamp": timestamp(),
+            "stage": stage.name,
+            "status": "failed",
+            "prompt": str(as_relative(prompt_path, project_root)),
+            "response": str(as_relative(response_path, project_root)),
+            "patches_applied": patches_applied,
+            "notes": str(exc),
+        }
+        update_batch_report(
+            codex_dir,
+            batch_id,
+            batch_meta,
+            run_record,
+            args.failure_status,
+        )
+        raise
+
+    print(f"[codex-run] Done. Prompt: {prompt_path}, Response: {response_path}")
+    if patches_applied:
+        print(f"[codex-run] Applied {patches_applied} patch block(s).")
+    elif status_note:
+        print(f"[codex-run] {status_note}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except RunnerError as exc:
+        print(f"[codex-run] ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(1)

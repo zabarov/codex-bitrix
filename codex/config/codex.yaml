@@ -1,0 +1,46 @@
+project: "BitrixProject"
+framework: "Bitrix"
+language: "PHP"
+
+steps:
+  - name: prepare_env
+    run: "./codex/bin/codex-init"
+
+  - name: generate_code
+    run: "./codex/bin/codex-orchestrate --stage=generate"
+
+  - name: run_tests
+    run: >
+      vendor/bin/phpunit --configuration codex/config/phpunit.xml
+      --stop-on-failure --log-junit codex/results/checks/phpunit-junit.xml
+    on_fail: fix_code
+
+  - name: static_analysis
+    run: >
+      vendor/bin/phpstan analyse -c codex/config/phpstan.neon
+      --error-format=json > codex/results/checks/phpstan-report.json || exit 2
+    on_fail: fix_code_static
+
+  - name: coding_style
+    run: >
+      vendor/bin/php-cs-fixer fix --config=codex/config/rules.php-cs-fixer.php
+      --dry-run --diff > codex/results/checks/phpcs-report.txt || exit 3
+    on_fail: fix_style
+
+  - name: fix_code
+    run: "./codex/bin/codex-orchestrate --stage=fix_tests"
+
+  - name: fix_code_static
+    run: "./codex/bin/codex-orchestrate --stage=fix_static"
+
+  - name: fix_style
+    run: "./codex/bin/codex-orchestrate --stage=fix_style"
+
+  - name: final_tests
+    run: >
+      vendor/bin/phpunit --configuration codex/config/phpunit.xml
+      --log-junit codex/results/checks/phpunit-junit.xml
+    on_fail: abort
+
+  - name: snapshot
+    run: "./codex/bin/codex-snapshot --includes codex/config/includes.txt --excludes codex/config/excludes.txt"

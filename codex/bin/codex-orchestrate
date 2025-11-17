@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+
+"""
+Helper wrapper that picks the right batch from pipeline.json (or last run)
+and calls codex-run with the desired stage.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import List, Optional
+
+
+class OrchestratorError(Exception):
+    """Raised when pipeline selection fails."""
+
+
+@dataclass
+class BatchInfo:
+    batch_id: str
+    batch_file: Path
+
+
+def resolve_paths() -> tuple[Path, Path, Path, Path]:
+    bin_dir = Path(__file__).resolve().parent
+    codex_dir = bin_dir.parent
+    pipeline_path = codex_dir / "batches" / "pipeline.json"
+    project_root = codex_dir.parent
+    return bin_dir, codex_dir, pipeline_path, project_root
+
+
+def load_pipeline(pipeline_path: Path) -> List[dict]:
+    if not pipeline_path.exists():
+        raise OrchestratorError(f"Файл пайплайна не найден: {pipeline_path}")
+    try:
+        return json.loads(pipeline_path.read_text())
+    except json.JSONDecodeError as exc:
+        raise OrchestratorError(f"Не удалось распарсить pipeline.json: {exc}") from exc
+
+
+def deps_done(batch: dict, status_map: dict) -> bool:
+    for dep in batch.get("depends_on", []):
+        if status_map.get(dep) != "done":
+            return False
+    return True
+
+
+def select_pending_batch(pipeline: List[dict]) -> dict:
+    status_map = {item.get("id"): item.get("status") for item in pipeline}
+    for item in pipeline:
+        if item.get("status") == "pending" and deps_done(item, status_map):
+            return item
+    raise OrchestratorError("Нет батчей со статусом pending и выполненными зависимостями.")
+
+
+def load_last_run(codex_dir: Path) -> dict:
+    path = codex_dir / "results" / "state" / "last-run.json"
+    if not path.exists():
+        raise OrchestratorError(
+            "Не найден файл состояния последнего запуска (results/state/last-run.json). "
+            "Сначала выполните стадию generate."
+        )
+    return json.loads(path.read_text())
+
+
+def find_batch_by_file(pipeline: List[dict], rel_path: str) -> dict:
+    for item in pipeline:
+        if item.get("batch_file") == rel_path:
+            return item
+    raise OrchestratorError(f"Батч с файлом '{rel_path}' не найден в pipeline.json.")
+
+
+def select_batch(
+    stage: str,
+    codex_dir: Path,
+    pipeline: List[dict],
+    project_root: Path,
+    override_file: Optional[str],
+) -> BatchInfo:
+    target: dict
+    if stage == "generate":
+        if override_file:
+            target = find_batch_by_file(pipeline, override_file)
+        else:
+            target = select_pending_batch(pipeline)
+    else:
+        if override_file:
+            target = find_batch_by_file(pipeline, override_file)
+        else:
+            target = load_last_run(codex_dir)
+            # If data came from last-run.json it already contains batch_id/batch_file
+            if "batch_file" in target and "batch_id" in target:
+                batch_file = project_root / target["batch_file"]
+                return BatchInfo(batch_id=target["batch_id"], batch_file=batch_file)
+            # fall back to pipeline (older format)
+            target = find_batch_by_file(pipeline, target.get("batch_file", ""))
+
+    batch_id = target.get("id") or target.get("batch_id")
+    batch_file_rel = target.get("batch_file")
+    if not batch_id or not batch_file_rel:
+        raise OrchestratorError(f"Некорректная запись батча: {target}")
+
+    batch_file = project_root / batch_file_rel
+    return BatchInfo(batch_id=batch_id, batch_file=batch_file)
+
+
+def run_codex(bin_dir: Path, project_root: Path, batch: BatchInfo, stage: str) -> int:
+    cmd = [
+        str(bin_dir / "codex-run"),
+        str(batch.batch_file),
+        f"--stage={stage}",
+    ]
+    completed = subprocess.run(cmd, cwd=str(project_root))
+    return completed.returncode
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Выбирает батч из pipeline.json и запускает codex-run.")
+    parser.add_argument("--stage", required=True, help="Стадия (generate, fix_tests, fix_static, fix_style).")
+    parser.add_argument(
+        "--batch-file",
+        help="Необязательный путь к YAML батча (от корня проекта). Если не задан, выбирается автоматически.",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    bin_dir, codex_dir, pipeline_path, project_root = resolve_paths()
+    pipeline = load_pipeline(pipeline_path)
+
+    batch = select_batch(args.stage, codex_dir, pipeline, project_root, args.batch_file)
+    return run_codex(bin_dir, project_root, batch, args.stage)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except OrchestratorError as exc:
+        print(f"[codex-orchestrate] Ошибка: {exc}", file=sys.stderr)
+        raise SystemExit(1)

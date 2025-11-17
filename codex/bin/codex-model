@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+
+"""
+Wrapper around LLM provider for Codex runner.
+Reads prompt from STDIN, prepends system prompt, calls provider (OpenAI by default),
+and prints model response to STDOUT.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+try:
+    import yaml
+except ImportError as exc:  # pragma: no cover
+    raise SystemExit(f"[codex-model] Требуется пакет PyYAML: {exc}")
+
+
+@dataclass
+class ModelConfig:
+    provider: str
+    model: Optional[str]
+    system_prompt_path: Optional[Path]
+    temperature: float
+    max_tokens: int
+    base_url: str
+
+
+def project_paths() -> tuple[Path, Path]:
+    bin_dir = Path(__file__).resolve().parent
+    codex_dir = bin_dir.parent
+    project_root = codex_dir.parent
+    return codex_dir, project_root
+
+
+def load_config(codex_dir: Path) -> ModelConfig:
+    config_path = codex_dir / "config" / "codex-model.yaml"
+    if not config_path.exists():
+        raise SystemExit(f"[codex-model] Конфиг не найден: {config_path}")
+    data = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    system_prompt = data.get("system_prompt")
+    system_path = None
+    if system_prompt:
+        system_path = (codex_dir.parent / system_prompt).resolve()
+    return ModelConfig(
+        provider=data.get("provider", "openai"),
+        model=data.get("model"),
+        system_prompt_path=system_path,
+        temperature=float(data.get("temperature", 0)),
+        max_tokens=int(data.get("max_tokens", 2048)),
+        base_url=data.get("base_url", "https://api.openai.com/v1"),
+    )
+
+
+def read_system_prompt(config: ModelConfig) -> str:
+    if not config.system_prompt_path:
+        return ""
+    if not config.system_prompt_path.exists():
+        raise SystemExit(f"[codex-model] System prompt file не найден: {config.system_prompt_path}")
+    return config.system_prompt_path.read_text(encoding="utf-8")
+
+
+def read_stdin() -> str:
+    return sys.stdin.read()
+
+
+def call_openai(config: ModelConfig, system_prompt: str, user_prompt: str) -> str:
+    api_key = os.environ.get("CODEX_MODEL_API_KEY") or os.environ.get("OPENAI_API_KEY")
+    if not api_key:
+        raise SystemExit("[codex-model] Не найден API-ключ. Установите CODEX_MODEL_API_KEY или OPENAI_API_KEY.")
+    model = config.model or "gpt-4.1-mini"
+    url = config.base_url.rstrip("/") + "/chat/completions"
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": config.temperature,
+        "max_tokens": config.max_tokens,
+    }
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:  # pragma: no cover
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise SystemExit(f"[codex-model] HTTP {exc.code}: {detail}")
+    except urllib.error.URLError as exc:  # pragma: no cover
+        raise SystemExit(f"[codex-model] Ошибка сети: {exc}")
+
+    try:
+        content = data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise SystemExit(f"[codex-model] Неожиданный формат ответа: {data}") from exc
+    return content
+
+
+def call_mock(_: ModelConfig, __: str, user_prompt: str) -> str:
+    header = "[codex-model mock]\n"
+    footer = "\n[конец mock-ответа]"
+    return f"{header}{user_prompt}{footer}"
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Codex model wrapper.")
+    parser.add_argument(
+        "--provider",
+        help="Переопределить провайдера (openai/mock). По умолчанию берётся из codex-model.yaml.",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    codex_dir, _ = project_paths()
+    config = load_config(codex_dir)
+    if args.provider:
+        config = ModelConfig(
+            provider=args.provider,
+            model=config.model,
+            system_prompt_path=config.system_prompt_path,
+            temperature=config.temperature,
+            max_tokens=config.max_tokens,
+            base_url=config.base_url,
+        )
+    system_prompt = read_system_prompt(config)
+    user_prompt = read_stdin()
+
+    if config.provider == "mock":
+        output = call_mock(config, system_prompt, user_prompt)
+    elif config.provider == "openai":
+        output = call_openai(config, system_prompt, user_prompt)
+    else:
+        raise SystemExit(f"[codex-model] Неизвестный провайдер: {config.provider}")
+
+    sys.stdout.write(output)
+    sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

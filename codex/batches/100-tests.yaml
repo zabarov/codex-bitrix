@@ -1,0 +1,26 @@
+id: "tests_and_quality"
+
+stages:
+  - name: "fix_tests"
+    prompt_template: "codex/inputs/prompts/fix_prompt.md"
+    inputs:
+      - "codex/results/checks/phpunit-junit.xml"
+      - "codex/config/standards/bitrix.md"
+    outputs:
+      - "code"
+
+  - name: "fix_static"
+    prompt_template: "codex/inputs/prompts/fix_prompt.md"
+    inputs:
+      - "codex/results/checks/phpstan-report.json"
+      - "codex/config/standards/bitrix.md"
+    outputs:
+      - "code"
+
+  - name: "fix_style"
+    prompt_template: "codex/inputs/prompts/fix_prompt.md"
+    inputs:
+      - "codex/results/checks/phpcs-report.txt"
+      - "codex/config/standards/bitrix.md"
+    outputs:
+      - "code"

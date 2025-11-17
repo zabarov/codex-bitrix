@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+
+"""
+Сбор снапшота для Bitrix-проекта:
+ - читает include/exclude-шаблоны,
+ - собирает содержимое файлов,
+ - пишет JSONL + meta и обновляет symlink last.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import fnmatch
+import hashlib
+import json
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterable, List
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Собрать снапшот Codex по include/exclude спискам.")
+    parser.add_argument("--includes", default="codex/config/includes.txt", help="Путь к файлу с include-паттернами.")
+    parser.add_argument("--excludes", default="codex/config/excludes.txt", help="Путь к файлу с exclude-паттернами.")
+    parser.add_argument("--output", default="codex/results/snapshot", help="Каталог для сохранения снапшотов.")
+    return parser.parse_args()
+
+
+def timestamp() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d-%H%M%S")
+
+
+def read_patterns(path: Path) -> List[str]:
+    if not path.exists():
+        return []
+    patterns: List[str] = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "/" not in line and not line.startswith("**"):
+            line = f"**/{line}"
+        patterns.append(line)
+    return patterns
+
+
+def matches_any(value: str, patterns: Iterable[str]) -> bool:
+    for pattern in patterns:
+        if fnmatch.fnmatch(value, pattern):
+            return True
+    return False
+
+
+def collect_files(root: Path, includes: List[str], excludes: List[str]) -> List[Path]:
+    if not includes:
+        includes = ["**"]
+    files: List[Path] = []
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(root).as_posix()
+        if not matches_any(rel, includes):
+            continue
+        if matches_any(rel, excludes):
+            continue
+        files.append(path)
+    files.sort()
+    return files
+
+
+def file_entry(root: Path, file_path: Path) -> dict:
+    rel = file_path.relative_to(root).as_posix()
+    data = file_path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    encoded = base64.b64encode(data).decode("ascii")
+    stat = file_path.stat()
+    return {
+        "path": rel,
+        "size": len(data),
+        "sha256": digest,
+        "mode": oct(stat.st_mode & 0o777),
+        "modified_at": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
+        "content_b64": encoded,
+    }
+
+
+def ensure_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+
+
+def write_snapshot(
+    root: Path,
+    files: List[Path],
+    output_dir: Path,
+    stamp: str,
+    includes_file: Path,
+    excludes_file: Path,
+) -> Path:
+    jsonl_path = output_dir / f"snapshot-{stamp}.jsonl"
+    meta_path = output_dir / f"snapshot-{stamp}.meta.json"
+    with jsonl_path.open("w", encoding="utf-8") as fh:
+        for file_path in files:
+            entry = file_entry(root, file_path)
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    meta = {
+        "generated_at": stamp,
+        "files": len(files),
+        "includes": str(includes_file),
+        "excludes": str(excludes_file),
+        "jsonl": jsonl_path.name,
+    }
+    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    last_link = output_dir / "last"
+    try:
+        if last_link.is_symlink() or last_link.exists():
+            last_link.unlink()
+        last_link.symlink_to(jsonl_path.name)
+    except OSError:
+        # На файловых системах без symlink просто записываем текстовый указатель.
+        last_link.write_text(jsonl_path.name, encoding="utf-8")
+    return jsonl_path
+
+
+def main() -> int:
+    args = parse_args()
+    bin_dir = Path(__file__).resolve().parent
+    codex_dir = bin_dir.parent
+    project_root = codex_dir.parent
+    includes_path = (project_root / args.includes).resolve()
+    excludes_path = (project_root / args.excludes).resolve()
+    output_dir = (project_root / args.output).resolve()
+
+    includes = read_patterns(includes_path)
+    excludes = read_patterns(excludes_path)
+    files = collect_files(project_root, includes, excludes)
+
+    ensure_dir(output_dir)
+    stamp = timestamp()
+    snapshot_path = write_snapshot(project_root, files, output_dir, stamp, includes_path, excludes_path)
+    print(f"[codex-snapshot] Файлов: {len(files)} -> {snapshot_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+
+"""
+Initial setup helper for Codex Bitrix projects.
+- Checks PHP/composer availability
+- Installs composer dependencies (optional)
+- Copies template bootstrap/tests/login if missing
+- Prepares codex/results directories
+"""
+
+from __future__ import annotations
+
+import argparse
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import List
+
+
+def project_root() -> Path:
+    return Path(__file__).resolve().parent.parent.parent
+
+
+def run_command(cmd: List[str], cwd: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, cwd=str(cwd), check=False, capture_output=True, text=True)
+
+
+def check_php(root: Path) -> None:
+    result = run_command(["php", "-r", "echo PHP_VERSION;"], root)
+    if result.returncode != 0:
+        raise SystemExit(
+            "[codex-init] PHP не найден. Установите PHP >=8 и добавьте его в PATH."
+        )
+    print(f"[codex-init] PHP {result.stdout.strip()}")
+
+
+def check_composer(root: Path) -> None:
+    result = run_command(["composer", "--version"], root)
+    if result.returncode != 0:
+        raise SystemExit("[codex-init] Composer не найден. Установите composer и добавьте в PATH.")
+    print(f"[codex-init] {result.stdout.strip()}")
+
+
+def composer_install(root: Path, skip: bool) -> None:
+    composer_json = root / "composer.json"
+    if not composer_json.exists():
+        print("[codex-init] composer.json не найден — шаг пропущен.")
+        return
+    if skip:
+        print("[codex-init] Пропускаем composer install (передан --skip-composer).")
+        return
+    print("[codex-init] Запуск composer install …")
+    result = subprocess.run(
+        ["composer", "install", "--no-interaction", "--prefer-dist"],
+        cwd=str(root),
+    )
+    if result.returncode != 0:
+        raise SystemExit("[codex-init] composer install завершился с ошибкой.")
+
+
+def copy_template(src: Path, dst: Path, force: bool, dry_run: bool) -> None:
+    if dst.exists() and not force:
+        print(f"[codex-init] Оставляем существующий {dst}")
+        return
+    if dry_run:
+        print(f"[codex-init] (dry-run) Скопировать {src} -> {dst}")
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+    print(f"[codex-init] Скопирован шаблон {dst}")
+
+
+def ensure_templates(root: Path, force: bool, dry_run: bool) -> None:
+    codex_dir = root / "codex"
+    copy_template(
+        codex_dir / "templates" / "local" / "phpunit" / "bootstrap.php",
+        root / "local" / "phpunit" / "bootstrap.php",
+        force,
+        dry_run,
+    )
+    copy_template(
+        codex_dir / "templates" / "local" / "phpunit" / "tests" / "BitrixSmokeTest.php",
+        root / "local" / "phpunit" / "tests" / "BitrixSmokeTest.php",
+        force,
+        dry_run,
+    )
+    copy_template(
+        codex_dir / "templates" / "login.php",
+        root / "login.php",
+        force=False,
+        dry_run=dry_run,
+    )
+
+
+def ensure_results_dirs(root: Path) -> None:
+    for path in [
+        root / "codex" / "results" / "artifacts",
+        root / "codex" / "results" / "batches",
+        root / "codex" / "results" / "checks",
+        root / "codex" / "results" / "snapshot",
+        root / "codex" / "results" / "state",
+    ]:
+        path.mkdir(parents=True, exist_ok=True)
+
+
+def ensure_env_file(root: Path, force: bool, dry_run: bool) -> None:
+    env_path = root / "codex" / ".env.local"
+    template = """# Codex local configuration
+# Заполни переменные и выполни: source codex/.env.local
+
+BITRIX_ROOT="{bitrix_root}"
+# CODEX_MODEL_API_KEY=""
+# OPENAI_API_KEY=""
+CODEX_MODEL_PROVIDER="openai"
+"""
+    content = template.format(bitrix_root=root.as_posix())
+    if env_path.exists() and not force:
+        print(f"[codex-init] Оставляем существующий {env_path}")
+        return
+    if dry_run:
+        print(f"[codex-init] (dry-run) Создать {env_path}")
+        return
+    env_path.write_text(content, encoding="utf-8")
+    print(f"[codex-init] Подготовлен {env_path}")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Codex Bitrix init helper.")
+    parser.add_argument("--skip-composer", action="store_true", help="Не запускать composer install.")
+    parser.add_argument("--force", action="store_true", help="Перезаписывать файлы из шаблонов.")
+    parser.add_argument("--dry-run", action="store_true", help="Только показать действия, без изменений.")
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    root = project_root()
+    check_php(root)
+    check_composer(root)
+    composer_install(root, args.skip_composer or args.dry_run)
+    ensure_templates(root, args.force, args.dry_run)
+    ensure_results_dirs(root)
+    ensure_env_file(root, args.force, args.dry_run)
+    print("[codex-init] Готово. Можно запускать ./codex/bin/codex-orchestrate --stage=generate")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

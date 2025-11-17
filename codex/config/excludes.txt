@@ -1,0 +1,9 @@
+vendor/**
+bitrix/**
+upload/**
+node_modules/**
+codex/results/**
+.idea/**
+.vscode/**
+*.log
+*.cache

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<phpunit
+    bootstrap="local/phpunit/bootstrap.php"
+    colors="true"
+    stopOnFailure="false"
+    failOnRisky="true"
+    failOnWarning="true"
+    beStrictAboutOutputDuringTests="true"
+>
+    <testsuites>
+        <testsuite name="Bitrix Suite">
+            <directory suffix="Test.php">./local/phpunit/tests</directory>
+        </testsuite>
+    </testsuites>
+</phpunit>
